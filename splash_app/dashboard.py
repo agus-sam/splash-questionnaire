@@ -316,6 +316,68 @@ def section_curtailment(res: Result, tech: str, lg: str) -> None:
 
 
 # ---------------------------------------------------------------- section 5
+def finance_summary(econ, base_cost: float) -> dict:
+    """Yearly heating cost before and after, in today's prices. ``base_cost`` is the modelled cost of today's system."""
+    saving = econ.fuel_saving_eur_y1 - econ.electricity_cost_eur_y1 - econ.om_eur_y
+    return {"before": base_cost, "after": base_cost - saving, "saving": saving,
+            "share": saving / base_cost if base_cost > 0 else None}
+
+
+def finance_cards(q: dict, base_cost: float, years: int, wacc_pct: float, partial_year: bool, lg: str) -> list[dict]:
+    """The three cards of one technology (NPV, saving, investment) as {label, value, lines, tone}."""
+    ec = q["econ"]
+    f = finance_summary(ec, base_cost)
+
+    rate = round(float(wacc_pct), 2)
+    wacc_text = fmt_num(rate, 0 if rate.is_integer() else 2, lg)
+    npv = {"label": f"NPV · {q['name']}", "value": fmt_eur(ec.npv_eur, lg),
+           "lines": [L(lg, f"{years} Jahre, Kalkulationszins {wacc_text} %", f"{years} years, {wacc_text} % discount rate")],
+           "tone": "good" if ec.npv_eur > 0 else "bad"}
+
+    more = round(f["saving"]) < 0
+    lines = []
+    if f["share"] is not None:
+        pct = fmt_num(abs(f["share"]) * 100, 1, lg)
+        lines.append(L(lg, f"{pct} % höhere Heizausgaben", f"{pct} % more heating spending") if more else
+                     L(lg, f"{pct} % weniger Heizausgaben", f"{pct} % less heating spending"))
+    lines.append(L(lg, "Heizkosten pro Jahr (modelliert): ", "Heating cost per year (modelled): ")
+                 + f"{fmt_eur(f['before'], lg)} → {fmt_eur(f['after'], lg)}")
+    if partial_year:
+        lines.append(L(lg, "Überschussstrom 2026 nur bis 22.11., verglichen mit den Heizkosten eines ganzen Jahres.",
+                       "2026 curtailment only to 22 Nov, compared with the heating cost of a full year."))
+    saving = {"label": L(lg, "Mehrkosten pro Jahr", "Extra cost per year") if more else L(lg, "Ersparnis pro Jahr", "Saving per year"),
+              "value": fmt_eur(abs(f["saving"]), lg), "lines": lines, "tone": "bad" if more else "good"}
+
+    lines = []
+    if ec.subsidy_eur > 0:
+        lines.append(L(lg, "Förderung: ", "Grant: ") + fmt_eur(ec.subsidy_eur, lg))
+    if ec.discounted_payback_years is None:
+        payback = L(lg, f"nicht innerhalb von {years} Jahren", f"not within {years} years")
+    else:
+        payback = f"{fmt_num(ec.discounted_payback_years, 1, lg)} " + L(lg, "Jahre", "years")
+    lines.append(L(lg, "Diskontierte Amortisation: ", "Discounted payback: ") + payback)
+    be = ec.break_even_price
+    be_text = "–" if be is None or be <= 0 else f"{fmt_num(be, 3, lg)} EUR/kWh"
+    price = f"{fmt_num(q['price'], 3, lg)} EUR/kWh"
+    assumed = L(lg, f"angesetzt: {price}", f"assumed: {price}")
+    if q["tech"] == "hp":
+        assumed = L(lg, f"angesetzt im Mittel: {price}", f"assumed average: {price}")
+    lines.append(L(lg, "Break-even Strompreis: ", "Break-even electricity price: ") + f"{be_text} ({assumed})")
+    invest = {"label": L(lg, "Investition", "Investment"), "value": fmt_eur(ec.investment_eur, lg), "lines": lines, "tone": ""}
+    return [npv, saving, invest]
+
+
+def _finance_cards(res: Result, pts: list[dict], base_cost: float, years: int, wacc_pct: float, lg: str) -> None:
+    for q in pts:
+        partial = q["tech"] == "flex" and not q["fo"].res.full_year
+        tiles = []
+        for card in finance_cards(q, base_cost, years, wacc_pct, partial, lg):
+            lines = "".join(f'<div class="r">{e(text.replace(" EUR", chr(160) + "EUR"))}</div>' for text in card["lines"])
+            tiles.append(f'<div class="sp-kpi {card["tone"]}"><div class="l">{e(card["label"])}</div>'
+                         f'<div class="v">{e(card["value"])}</div>{lines}</div>')
+        st.markdown(f'<div class="sp-kpis">{"".join(tiles)}</div>', unsafe_allow_html=True)
+
+
 def section_finance(res: Result, params: Params, shown: list[dict], items: dict, lg: str) -> None:
     c = res.central
     st.markdown(f"### {L(lg, '5 · Finanzen erkunden', '5 · Financial exploration')}")
@@ -360,11 +422,7 @@ def section_finance(res: Result, params: Params, shown: list[dict], items: dict,
         q = dict(p)
         q["econ"], q["price"], q["invest"] = ec, price, ec.investment_eur
         new_pts.append(q)
-    kpi_row([
-        {"label": f"NPV · {q['name']}", "value": fmt_eur(q["econ"].npv_eur, lg),
-         "range": L(lg, "Break-even Strompreis: ", "Break-even price: ") + ("–" if not q["econ"].break_even_price or q["econ"].break_even_price <= 0
-                                                                           else f"{fmt_num(q['econ'].break_even_price, 3, lg)} EUR/kWh"),
-         "tone": "good" if q["econ"].npv_eur > 0 else "bad"} for q in new_pts])
+    _finance_cards(res, new_pts, c.base_cost_eur * fuel_f / 100.0, int(life), wacc, lg)
     g1, g2 = st.columns(2)
     g1.plotly_chart(viz.invest_compare(new_pts, lg), key="fin_inv_chart", **stretch())
     g2.plotly_chart(viz.discounted_cumulative(new_pts, wacc / 100.0, lg), key="fin_cum_chart", **stretch())
